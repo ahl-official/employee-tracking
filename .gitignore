@@ -11,5 +11,10 @@ frontend/dist/
 agent/config.ini
 agent/offline_queue.db
 agent/__pycache__/
+agent/build/
+agent/dist/
+agent/*.spec
+# Built locally; deploy the .exe to the VPS (do not rely on git for large binaries)
+# agent/DeskTrackAgent.exe
 
 

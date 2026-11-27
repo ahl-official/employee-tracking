@@ -903,6 +903,23 @@ def static_agent_reqs():
     return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/plain")
 
 
+@app.get("/static/agent/DeskTrackAgent.exe")
+def static_agent_exe():
+    """Standalone Windows agent (.exe) — employees do not need Python installed."""
+    for path in (AGENT_DIR / "DeskTrackAgent.exe", AGENT_DIR / "dist" / "DeskTrackAgent.exe"):
+        if path.is_file():
+            return FileResponse(
+                path,
+                media_type="application/octet-stream",
+                filename="DeskTrackAgent.exe",
+                headers={"Cache-Control": "no-store"},
+            )
+    return PlainTextResponse(
+        "DeskTrackAgent.exe not on server yet. Run agent/build_exe.bat on Windows and copy DeskTrackAgent.exe into the agent/ folder on the VPS.",
+        status_code=404,
+    )
+
+
 def _build_connector_bat(target_user: User, request: Request, db: Session) -> str:
     """Builds a self-contained 1-click Windows connector .bat file for a given employee."""
     # Determine public URL
@@ -962,135 +979,83 @@ if (!(Test-Path $InstallDir)) {{
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 }}
 
-# 1. Unpack tracker code directly
-Write-Host "Setting up tracker components..." -ForegroundColor Cyan
-$agentB64 = "{agent_code_b64}"
-if ($agentB64 -and $agentB64.Length -gt 100) {{
-    [System.IO.File]::WriteAllBytes("$InstallDir\\desktrack_agent.py", [System.Convert]::FromBase64String($agentB64))
-}} else {{
-    $agentUrls = @(
-        "$ServerUrl/static/agent/desktrack_agent.py",
-        "https://raw.githubusercontent.com/ahl-official/employee-tracking/main/agent/desktrack_agent.py"
-    )
-    $downloaded = $false
-    foreach ($u in $agentUrls) {{
-        try {{
-            Invoke-WebRequest -Uri $u -OutFile "$InstallDir\\desktrack_agent.py" -UseBasicParsing -TimeoutSec 10
-            $downloaded = $true
-            break
-        }} catch {{}}
-    }}
-    if (!$downloaded) {{
-        Write-Host "Failed to obtain tracker from server." -ForegroundColor Red
-        Read-Host "Press Enter to exit"
-        exit 1
-    }}
-}}
-
-# 2. Deploy configuration directly (guaranteed correct values)
+# Deploy config (no typing required)
 $configText = "[server]`r`nurl = $ServerUrl`r`n`r`n[auth]`r`nusername = $Username`r`npassword = $AgentPassword`r`n`r`n[agent]`r`ncamera_index = 0`r`ninterval_seconds = 2.0`r`nauto_clock_in = true`r`n"
 [System.IO.File]::WriteAllText("$InstallDir\\config.ini", $configText, [System.Text.Encoding]::UTF8)
 
-# 3. Detect functional Python (skipping WindowsApps Microsoft Store stub)
-function Find-Python {{
-    $candidates = @(
-        "python.exe",
-        "python3.exe",
-        "py.exe",
-        "$env:LOCALAPPDATA\\Programs\\Python\\Python312\\python.exe",
-        "$env:LOCALAPPDATA\\Programs\\Python\\Python311\\python.exe",
-        "$env:LOCALAPPDATA\\Programs\\Python\\Python310\\python.exe",
-        "C:\\Python312\\python.exe",
-        "C:\\Python311\\python.exe",
-        "C:\\Python310\\python.exe",
-        "C:\\Program Files\\Python312\\python.exe",
-        "C:\\Program Files\\Python311\\python.exe"
-    )
-    foreach ($c in $candidates) {{
-        try {{
-            $ver = & $c -c "import sys; print(sys.version_info[0])" 2>$null
-            if ($ver -eq "3") {{
-                $cmdObj = Get-Command $c -ErrorAction SilentlyContinue
-                if ($cmdObj -and $cmdObj.Source -and ($cmdObj.Source -notlike "*WindowsApps*")) {{
-                    return $cmdObj.Source
-                }}
-                if (Test-Path $c) {{ return $c }}
-            }}
-        }} catch {{}}
+$ExePath = "$InstallDir\\DeskTrackAgent.exe"
+$LaunchTarget = $null
+$LaunchArgs = $null
+
+# Prefer standalone .exe (NO Python install on employee PC)
+Write-Host "Downloading DeskTrack agent (no Python required)..." -ForegroundColor Cyan
+try {{
+    Invoke-WebRequest -Uri "$ServerUrl/static/agent/DeskTrackAgent.exe" -OutFile $ExePath -UseBasicParsing -TimeoutSec 120
+    if ((Test-Path $ExePath) -and ((Get-Item $ExePath).Length -gt 1000000)) {{
+        $LaunchTarget = $ExePath
+        $LaunchArgs = $null
+        Write-Host "[OK] Standalone agent ready (no Python needed)." -ForegroundColor Green
+    }} else {{
+        Remove-Item $ExePath -Force -ErrorAction SilentlyContinue
     }}
-    return $null
+}} catch {{
+    Write-Host "Standalone .exe not on server yet — using portable Python runtime..." -ForegroundColor Yellow
 }}
 
-$pythonExe = Find-Python
-if (!$pythonExe) {{
-    Write-Host "Python not found. Installing Python quietly in background..." -ForegroundColor Yellow
-    $TargetInstaller = "$env:TEMP\\python_installer.exe"
-    try {{
-        Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe" -OutFile $TargetInstaller -UseBasicParsing
-        Start-Process -FilePath $TargetInstaller -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_pip=1" -Wait
-        $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-        $pythonExe = Find-Python
-    }} catch {{
-        Write-Host "Could not auto-download Python." -ForegroundColor Red
+# Fallback: silent portable (embeddable) Python in this folder — still no manual install / PATH
+if (!$LaunchTarget) {{
+    Write-Host "Setting up portable runtime (automatic, no installer UI)..." -ForegroundColor Cyan
+    $agentB64 = "{agent_code_b64}"
+    if ($agentB64 -and $agentB64.Length -gt 100) {{
+        [System.IO.File]::WriteAllBytes("$InstallDir\\desktrack_agent.py", [System.Convert]::FromBase64String($agentB64))
+    }} else {{
+        Invoke-WebRequest -Uri "$ServerUrl/static/agent/desktrack_agent.py" -OutFile "$InstallDir\\desktrack_agent.py" -UseBasicParsing -TimeoutSec 30
     }}
+
+    $RuntimeDir = "$InstallDir\\runtime"
+    $EmbedZip = "$env:TEMP\\desktrack-python-embed.zip"
+    if (!(Test-Path "$RuntimeDir\\python.exe")) {{
+        Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip" -OutFile $EmbedZip -UseBasicParsing -TimeoutSec 120
+        if (Test-Path $RuntimeDir) {{ Remove-Item $RuntimeDir -Recurse -Force }}
+        New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
+        Expand-Archive -Path $EmbedZip -DestinationPath $RuntimeDir -Force
+        $pth = Get-ChildItem $RuntimeDir -Filter "python*._pth" | Select-Object -First 1
+        if ($pth) {{
+            $lines = Get-Content $pth.FullName
+            $lines = $lines | ForEach-Object {{ if ($_ -match '^#\\s*import\\s+site') {{ 'import site' }} else {{ $_ }} }}
+            if ($lines -notcontains 'Lib\\site-packages') {{ $lines += 'Lib\\site-packages' }}
+            Set-Content -Path $pth.FullName -Value $lines -Encoding ASCII
+        }}
+        Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "$RuntimeDir\\get-pip.py" -UseBasicParsing
+        & "$RuntimeDir\\python.exe" "$RuntimeDir\\get-pip.py" --no-warn-script-location
+        & "$RuntimeDir\\python.exe" -m pip install --quiet --upgrade requests
+    }}
+    $pythonExe = "$RuntimeDir\\python.exe"
+    $pythonwExe = "$RuntimeDir\\pythonw.exe"
+    if (!(Test-Path $pythonwExe)) {{ $pythonwExe = $pythonExe }}
+    $LaunchTarget = $pythonwExe
+    $LaunchArgs = "`"$InstallDir\\desktrack_agent.py`""
+    Write-Host "[OK] Portable runtime ready." -ForegroundColor Green
 }}
 
-if (!$pythonExe) {{
-    Write-Host ""
-    Write-Host "==========================================================" -ForegroundColor Red
-    Write-Host " PYTHON 3 IS REQUIRED                                     " -ForegroundColor Red
-    Write-Host "==========================================================" -ForegroundColor Red
-    Write-Host "Please install Python 3 on this computer:" -ForegroundColor Yellow
-    Write-Host "1. Download from: https://www.python.org/downloads/" -ForegroundColor White
-    Write-Host "2. IMPORTANT: Tick 'Add python.exe to PATH' during install!" -ForegroundColor Yellow
-    Write-Host "3. Run this Connect file again." -ForegroundColor White
-    Write-Host "==========================================================" -ForegroundColor Red
-    Read-Host "Press Enter to exit"
-    exit 1
-}}
-Write-Host "Using Python: $pythonExe" -ForegroundColor Gray
-
-# 4. Pip install dependencies if missing
-$reqOk = & $pythonExe -c "import requests; print('OK')" 2>$null
-if ($reqOk -ne "OK") {{
-    Write-Host "Installing required libraries (requests)..." -ForegroundColor Cyan
-    & $pythonExe -m pip install --quiet --upgrade requests
-}}
-
-# 5. Live authentication verification test
-Write-Host "Verifying workstation connection with DeskTrack server..." -ForegroundColor Cyan
-$authCheck = & $pythonExe -c "import requests; s = requests.Session(); r = s.post('$ServerUrl/api/agent/login', json={{'username': '$Username', 'password': '$AgentPassword'}}, timeout=15); data = r.json() if r.content else {{}}; print('OK' if r.status_code == 200 and data.get('ok') else f'ERR:{{r.status_code}}:{{data.get(\"error\", \"\")}}')" 2>$null
-
-if ($authCheck -notmatch "^OK") {{
-    Write-Host ""
-    Write-Host "[WARNING] Server responded: $authCheck" -ForegroundColor Yellow
-    Write-Host "The tracker will start and retry automatically once connection is established." -ForegroundColor Gray
-}} else {{
-    Write-Host "[OK] Authenticated successfully with DeskTrack server!" -ForegroundColor Green
-}}
-
-# 6. Stop any existing background agent instances before launching
+# Stop old agent
 $pidFile = "$InstallDir\\desktrack_agent.pid"
 if (Test-Path $pidFile) {{
     try {{
         $oldPid = [int](Get-Content -Path $pidFile -TotalCount 1)
-        if ($oldPid -gt 0) {{
-            Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
-        }}
+        if ($oldPid -gt 0) {{ Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue }}
     }} catch {{}}
 }}
+Get-Process -Name "DeskTrackAgent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like "*desktrack_agent.py*" }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
 
-# 7. Resolve pythonw.exe
-$pyDir = Split-Path $pythonExe
-$pythonwExe = Join-Path $pyDir "pythonw.exe"
-if (!(Test-Path $pythonwExe)) {{
-    $pythonwExe = $pythonExe
-}}
-
-# 8. Inject Windows startup registry entry & Startup folder VBScript (guaranteed to launch on boot)
+# Startup + desktop shortcut
 $RegPath = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-$LaunchCommand = "`"$pythonwExe`" `"$InstallDir\\desktrack_agent.py`""
+if ($LaunchArgs) {{
+    $LaunchCommand = "`"$LaunchTarget`" $LaunchArgs"
+}} else {{
+    $LaunchCommand = "`"$LaunchTarget`""
+}}
 Set-ItemProperty -Path $RegPath -Name "DeskTrackAgent" -Value $LaunchCommand -ErrorAction SilentlyContinue
 
 $StartupDir = [Environment]::GetFolderPath('Startup')
@@ -1098,46 +1063,37 @@ if (Test-Path $StartupDir) {{
     $VbsPath = Join-Path $StartupDir "DeskTrackAgent.vbs"
     $q = [char]34
     $vbsLine1 = 'Set WshShell = CreateObject(' + $q + 'WScript.Shell' + $q + ')'
-    $vbsLine2 = 'WshShell.Run ' + $q + $q + $q + $pythonwExe + $q + $q + ' ' + $q + $q + $q + $InstallDir + '\\desktrack_agent.py' + $q + $q + $q + ', 0, False'
+    if ($LaunchArgs) {{
+        $vbsLine2 = 'WshShell.Run ' + $q + $q + $q + $LaunchTarget + $q + $q + ' ' + $LaunchArgs.Replace('"', $q + $q) + $q + ', 0, False'
+    }} else {{
+        $vbsLine2 = 'WshShell.Run ' + $q + $q + $q + $LaunchTarget + $q + $q + $q + ', 0, False'
+    }}
     [System.IO.File]::WriteAllLines($VbsPath, @($vbsLine1, $vbsLine2), [System.Text.Encoding]::ASCII)
 }}
 
-# 9. Create Desktop shortcut so the user can easily start or see the tracker anytime
 try {{
     $DesktopDir = [Environment]::GetFolderPath('Desktop')
     $ws = New-Object -ComObject WScript.Shell
     $shortcut = $ws.CreateShortcut((Join-Path $DesktopDir "DeskTrack Agent.lnk"))
-    $shortcut.TargetPath = $pythonwExe
-    $shortcut.Arguments = "`"$InstallDir\\desktrack_agent.py`""
+    $shortcut.TargetPath = $LaunchTarget
+    if ($LaunchArgs) {{ $shortcut.Arguments = $LaunchArgs }}
     $shortcut.WorkingDirectory = $InstallDir
     $shortcut.Description = "DeskTrack Workstation Desktop Agent"
     $shortcut.Save()
 }} catch {{}}
 
-# 10. Launch background agent immediately
-Start-Process -FilePath $pythonwExe -ArgumentList "`"$InstallDir\\desktrack_agent.py`"" -WorkingDirectory $InstallDir
-
-Start-Sleep -Seconds 2
-$agentStarted = $false
-if (Test-Path $pidFile) {{
-    try {{
-        $newPid = [int](Get-Content -Path $pidFile -TotalCount 1)
-        if ($newPid -gt 0 -and (Get-Process -Id $newPid -ErrorAction SilentlyContinue)) {{
-            $agentStarted = $true
-        }}
-    }} catch {{}}
-}}
-if (!$agentStarted) {{
-    Start-Process -FilePath $pythonExe -ArgumentList "`"$InstallDir\\desktrack_agent.py`"" -WindowStyle Hidden -WorkingDirectory $InstallDir
+if ($LaunchArgs) {{
+    Start-Process -FilePath $LaunchTarget -ArgumentList $LaunchArgs -WorkingDirectory $InstallDir
+}} else {{
+    Start-Process -FilePath $LaunchTarget -WorkingDirectory $InstallDir
 }}
 
 Write-Host ""
 Write-Host "==========================================" -ForegroundColor Green
 Write-Host "   Connected Successfully!               " -ForegroundColor Green
 Write-Host "==========================================" -ForegroundColor Green
-Write-Host "Desktop tracker is active and running in background." -ForegroundColor Green
-Write-Host "All apps (Chrome, CRM, Excel, WhatsApp, etc.) are now being tracked." -ForegroundColor White
-Write-Host "Desktop shortcut created: DeskTrack Agent." -ForegroundColor Gray
+Write-Host "No manual Python install needed." -ForegroundColor Green
+Write-Host "Desktop tracker is running in the background." -ForegroundColor White
 Write-Host "Starts automatically on Windows login." -ForegroundColor Gray
 Start-Sleep -Seconds 4
 """

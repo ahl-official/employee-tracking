@@ -20,7 +20,11 @@ from pathlib import Path
 
 import requests
 
-ROOT = Path(__file__).resolve().parent
+# PyInstaller one-file exe: data next to the .exe, not inside the temp unpack dir
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.ini"
 LOG_PATH = ROOT / "agent.log"
 PID_PATH = ROOT / "desktrack_agent.pid"
@@ -196,6 +200,9 @@ def load_config() -> configparser.ConfigParser:
 
 
 def maybe_self_update(base: str = "") -> None:
+    # Frozen .exe builds are updated by re-downloading DeskTrackAgent.exe from the server
+    if getattr(sys, "frozen", False):
+        return
     try:
         url = f"{base}/static/agent/desktrack_agent.py" if base else AGENT_RAW_URL
         with urllib.request.urlopen(url, timeout=5) as res:
