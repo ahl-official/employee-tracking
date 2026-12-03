@@ -158,7 +158,7 @@ export default function Employee() {
           <strong>{today.break_used || "0m"}</strong>
         </div>
         <div className="kpi">
-          <span title="Seated ÷ 9h workday">Presence %</span>
+          <span title="(Seated + approved tasks) ÷ 9h workday">Presence %</span>
           <strong>{today.presence_pct != null ? `${today.presence_pct}%` : "—"}</strong>
         </div>
       </div>

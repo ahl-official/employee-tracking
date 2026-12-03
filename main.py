@@ -979,13 +979,15 @@ if (!(Test-Path $InstallDir)) {{
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 }}
 
-# Deploy config (no typing required)
+# Deploy config WITHOUT UTF-8 BOM (BOM breaks ConfigParser → agent dies silently)
 $configText = "[server]`r`nurl = $ServerUrl`r`n`r`n[auth]`r`nusername = $Username`r`npassword = $AgentPassword`r`n`r`n[agent]`r`ncamera_index = 0`r`ninterval_seconds = 2.0`r`nauto_clock_in = true`r`n"
-[System.IO.File]::WriteAllText("$InstallDir\\config.ini", $configText, [System.Text.Encoding]::UTF8)
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+[System.IO.File]::WriteAllText("$InstallDir\\config.ini", $configText, $utf8NoBom)
 
 $ExePath = "$InstallDir\\DeskTrackAgent.exe"
 $LaunchTarget = $null
 $LaunchArgs = $null
+$AgentMode = ""
 
 # Prefer standalone .exe (NO Python install on employee PC)
 Write-Host "Downloading DeskTrack agent (no Python required)..." -ForegroundColor Cyan
@@ -994,12 +996,14 @@ try {{
     if ((Test-Path $ExePath) -and ((Get-Item $ExePath).Length -gt 1000000)) {{
         $LaunchTarget = $ExePath
         $LaunchArgs = $null
+        $AgentMode = "exe"
         Write-Host "[OK] Standalone agent ready (no Python needed)." -ForegroundColor Green
     }} else {{
         Remove-Item $ExePath -Force -ErrorAction SilentlyContinue
+        Write-Host "[!] Server returned a tiny/invalid exe — falling back." -ForegroundColor Yellow
     }}
 }} catch {{
-    Write-Host "Standalone .exe not on server yet — using portable Python runtime..." -ForegroundColor Yellow
+    Write-Host "[!] Standalone .exe not on server yet — using portable Python runtime..." -ForegroundColor Yellow
 }}
 
 # Fallback: silent portable (embeddable) Python in this folder — still no manual install / PATH
@@ -1028,14 +1032,44 @@ if (!$LaunchTarget) {{
         }}
         Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile "$RuntimeDir\\get-pip.py" -UseBasicParsing
         & "$RuntimeDir\\python.exe" "$RuntimeDir\\get-pip.py" --no-warn-script-location
+        if ($LASTEXITCODE -ne 0) {{
+            Write-Host "[FAIL] Could not bootstrap portable pip. Check internet / Defender." -ForegroundColor Red
+            Read-Host "Press Enter to exit"
+            exit 1
+        }}
         & "$RuntimeDir\\python.exe" -m pip install --quiet --upgrade requests
+        if ($LASTEXITCODE -ne 0) {{
+            Write-Host "[FAIL] Could not install requests into portable Python." -ForegroundColor Red
+            Read-Host "Press Enter to exit"
+            exit 1
+        }}
     }}
     $pythonExe = "$RuntimeDir\\python.exe"
     $pythonwExe = "$RuntimeDir\\pythonw.exe"
     if (!(Test-Path $pythonwExe)) {{ $pythonwExe = $pythonExe }}
+    if (!(Test-Path $pythonExe)) {{
+        Write-Host "[FAIL] Portable python.exe missing." -ForegroundColor Red
+        Read-Host "Press Enter to exit"
+        exit 1
+    }}
     $LaunchTarget = $pythonwExe
     $LaunchArgs = "`"$InstallDir\\desktrack_agent.py`""
+    $AgentMode = "python"
     Write-Host "[OK] Portable runtime ready." -ForegroundColor Green
+}}
+
+# Prove credentials work BEFORE claiming success
+Write-Host "Verifying agent login with server..." -ForegroundColor Cyan
+try {{
+    $loginBody = @{{ username = $Username; password = $AgentPassword }} | ConvertTo-Json
+    $loginRes = Invoke-RestMethod -Uri "$ServerUrl/api/agent/login" -Method POST -Body $loginBody -ContentType "application/json" -TimeoutSec 20
+    if (-not $loginRes.ok) {{ throw "login rejected" }}
+    Write-Host "[OK] Authenticated as $($loginRes.user.name)." -ForegroundColor Green
+}} catch {{
+    Write-Host "[FAIL] Agent credentials rejected by server: $_" -ForegroundColor Red
+    Write-Host "Ask HR to re-download 1-Click Connect for this employee." -ForegroundColor Yellow
+    Read-Host "Press Enter to exit"
+    exit 1
 }}
 
 # Stop old agent
@@ -1082,19 +1116,55 @@ try {{
     $shortcut.Save()
 }} catch {{}}
 
+# Clear old log so we can detect a fresh start
+$AgentLog = "$InstallDir\\agent.log"
+Remove-Item $AgentLog -Force -ErrorAction SilentlyContinue
+
 if ($LaunchArgs) {{
     Start-Process -FilePath $LaunchTarget -ArgumentList $LaunchArgs -WorkingDirectory $InstallDir
 }} else {{
     Start-Process -FilePath $LaunchTarget -WorkingDirectory $InstallDir
 }}
 
+# Wait briefly and confirm the agent process is alive / logged in
+Start-Sleep -Seconds 3
+$alive = $false
+if ($AgentMode -eq "exe") {{
+    $alive = [bool](Get-Process -Name "DeskTrackAgent" -ErrorAction SilentlyContinue)
+}} else {{
+    $alive = [bool](Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like "*desktrack_agent.py*" }})
+}}
+$logOk = $false
+if (Test-Path $AgentLog) {{
+    $tail = Get-Content $AgentLog -Tail 40 -ErrorAction SilentlyContinue
+    if ($tail -match "Hello |Reporting desktop apps|Logging in as") {{ $logOk = $true }}
+    if ($tail -match "Agent crashed|Invalid config|Missing .*config") {{
+        Write-Host "[FAIL] Agent crashed on startup. Last log lines:" -ForegroundColor Red
+        $tail | Select-Object -Last 8 | ForEach-Object {{ Write-Host $_ -ForegroundColor Yellow }}
+        Read-Host "Press Enter to exit"
+        exit 1
+    }}
+}}
+
+if (-not $alive -and -not $logOk) {{
+    Write-Host "[FAIL] Agent did not stay running after launch." -ForegroundColor Red
+    Write-Host "Check Windows Defender quarantine, or open: $AgentLog" -ForegroundColor Yellow
+    Read-Host "Press Enter to exit"
+    exit 1
+}}
+
 Write-Host ""
 Write-Host "==========================================" -ForegroundColor Green
 Write-Host "   Connected Successfully!               " -ForegroundColor Green
 Write-Host "==========================================" -ForegroundColor Green
-Write-Host "No manual Python install needed." -ForegroundColor Green
+if ($AgentMode -eq "exe") {{
+    Write-Host "Mode: standalone .exe (no Python)." -ForegroundColor Green
+}} else {{
+    Write-Host "Mode: portable Python runtime." -ForegroundColor Green
+}}
 Write-Host "Desktop tracker is running in the background." -ForegroundColor White
 Write-Host "Starts automatically on Windows login." -ForegroundColor Gray
+Write-Host "Log: $AgentLog" -ForegroundColor Gray
 Start-Sleep -Seconds 4
 """
 

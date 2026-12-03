@@ -111,7 +111,7 @@ export default function Reports() {
               <th title="Face visible while clocked in">Seated</th>
               <th title="Unapproved away time exceeding the 1h daily break allowance (after 15m face buffer).">Idle</th>
               <th title="Personal break time used out of 1h daily allowance">Break used</th>
-              <th title="Seated ÷ 9h workday">Presence %</th>
+              <th title="(Seated + approved tasks) ÷ 9h workday">Presence %</th>
             </tr>
           </thead>
           <tbody>

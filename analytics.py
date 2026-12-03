@@ -562,9 +562,14 @@ def summarize(db, user_id: int, start: datetime, end: datetime) -> dict:
         # If break gets over, excess unapproved away time is put into idle time
         idle_s = max(0.0, unapproved_away_s - allowance)
 
-        # Presence %: (Seated + Approved Task Work) / Clocked
-        productive_s = min(total_clocked, seated_s + task_away_s)
-        presence = int(round(100.0 * productive_s / total_clocked)) if total_clocked > 0 else 0
+        # Presence %: (Seated + Approved Task Work) ÷ 9h workday (not ÷ clocked).
+        # Clocked-only math made 5 minutes seated look like 100%.
+        productive_s = seated_s + task_away_s
+        presence = (
+            min(100, int(round(100.0 * productive_s / workday_full)))
+            if workday_full > 0
+            else 0
+        )
 
     return {
         "samples": len(rows),

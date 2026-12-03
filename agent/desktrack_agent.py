@@ -195,7 +195,11 @@ def load_config() -> configparser.ConfigParser:
         log(f"Missing {CONFIG_PATH}")
         sys.exit(1)
     cfg = configparser.ConfigParser()
-    cfg.read(CONFIG_PATH, encoding="utf-8")
+    # utf-8-sig strips a UTF-8 BOM (PowerShell WriteAllText often adds one)
+    cfg.read(CONFIG_PATH, encoding="utf-8-sig")
+    if not cfg.has_section("auth") or not cfg.get("auth", "username", fallback="").strip():
+        log(f"Invalid config at {CONFIG_PATH} — missing auth username")
+        sys.exit(1)
     return cfg
 
 
@@ -348,5 +352,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    handle_auto_config()
-    main()
+    try:
+        handle_auto_config()
+        main()
+    except Exception as exc:
+        log(f"Agent crashed: {exc}")
+        raise

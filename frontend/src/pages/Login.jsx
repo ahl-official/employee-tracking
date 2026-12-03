@@ -173,7 +173,7 @@ export default function Login({ onLogin }) {
         </div>
 
         {mode === "login" ? (
-          <form className="login" onSubmit={submitLogin}>
+          <form className="login" onSubmit={submitLogin} autoComplete="off">
             <p className="auth-sub">Sign in with your DeskTrack username.</p>
             {error ? <p className="error">{error}</p> : null}
             <label>
@@ -181,7 +181,8 @@ export default function Login({ onLogin }) {
               <input
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                autoComplete="username"
+                autoComplete="off"
+                name="desktrack-username"
                 required
               />
             </label>
@@ -191,7 +192,8 @@ export default function Login({ onLogin }) {
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
+                autoComplete="new-password"
+                name="desktrack-password"
                 required
               />
             </label>
